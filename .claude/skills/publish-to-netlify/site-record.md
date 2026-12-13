@@ -52,9 +52,11 @@ dotfile: it is never uploaded with the site, and it never holds the token.
 | `access` | no | `public`: the link answered without a login. `private`: it asked for a login. As last checked. |
 | `privateReason` | no | Only while `access` is `private`: `person` (they asked for a private site), `team` (their Netlify team refused to open it), `protected` (opened, but it still asks for a login, such as a password), `unknown`. |
 | `keepPrivate` | no | `true` once the person asked for a private site (`--keep-private`): later runs leave it private until `--make-public`. |
+| `deploySource` | no | The built folder path and file-list fingerprint for a pending production deploy. Used by `--check` to resume uploads. |
+| `draftDeploy` | no | The pending draft's ID, source and privacy choice. Used by `--check --draft` to resume it. |
 
 `deploy.mjs --delete` deletes the site from Netlify and then removes the record; the record stays when Netlify
-refuses. Draft deploys (`--draft`) change nothing in the record. A record written before version 1 has only `siteId`, `name`,
+refuses. A draft's progress is stored separately from the production deploy. A record written before version 1 has only `siteId`, `name`,
 `url` and `adminUrl`; a reader should treat every key but `siteId` and `url` as optional, and ignore keys it does not
 know.
 

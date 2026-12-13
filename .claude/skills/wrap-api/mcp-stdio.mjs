@@ -51,7 +51,9 @@ async function send(url, { method, headers, body }, env) {
   const proxy = proxyFor(url, env);
   if (proxy) {
     const tunnel = await openTunnel(proxy, url.hostname, Number(url.port) || 443);
-    options.createConnection = () => tls.connect({ socket: tunnel, servername: url.hostname });
+    const agent = new https.Agent();
+    agent.createConnection = () => tls.connect({ socket: tunnel, servername: url.hostname });
+    options.agent = agent;
   }
   return new Promise((done, fail) => {
     const call = (url.protocol === "https:" ? https : http).request(url, options, (response) => {

@@ -130,7 +130,9 @@ Give the call an 8-minute `timeout`: a new site's first deploy can take Netlify 
   address and leaves the live site as it is.
 - Sites are public by default: once a deploy is ready, the site is opened to anyone with the link, even where their
   Netlify team keeps new sites private (a draft never changes it). Pass `--keep-private` only when the person asks for
-  a private site: it is remembered for later runs, and `--make-public` alone undoes it when they ask.
+  a private site. Before starting a private deploy, the command checks that the site requires a Netlify team login
+  and stops if it cannot verify protection. For a private draft, all deploys must already be protected. The
+  preference is remembered for later production runs, and `--make-public` alone undoes it when they ask.
 - It never uploads dotfiles and dot folders (`.env`, `.git`, `.openmausbot-secrets`, the site record),
   `node_modules`, env files, keys or certificates, or links to files elsewhere, and it stops if any file contains the
   token. The answer lists what it left out under `skipped`.
@@ -146,10 +148,10 @@ It prints one line of JSON:
   private; `protected`: it may have a password) and where it says the setting is. Change nothing else on their account.
 - `live` false with `"liveStatus": 200`: the link answers, but not as a web page (`contentType` is not `text/html`),
   so a browser would show the page's source. Say so; don't call it published.
-- `"pending": true` (`state` is `processing` or similar): Netlify is still working on it. It is not live yet and it
-  has not failed, so don't report a dead link or a failure, and don't deploy again. Run
-  `node "<root>/deploy.mjs" --check --token-file <the secret file's path>` once, a minute later; it answers the same
-  way. If it is still pending, say the site was sent and Netlify is still processing it, and give the link.
+- `"pending": true`: keep the built folder intact. Run
+  `node "<root>/deploy.mjs" --check --token-file <the secret file's path>` a minute later, with the same
+  `--project` if used. Add `--draft` to continue a draft. The check uploads any files Netlify still needs and
+  reports its progress. If it is still pending, tell the person what stage the command reports.
 - `live` false with a `message`: the deploy is ready but the link could not be reached from where you run. Say that,
   give the link, and check once more with `--check`.
 - `"ok": false`: tell the person plainly what Netlify answered (`error`) and what you will try; don't retry the same

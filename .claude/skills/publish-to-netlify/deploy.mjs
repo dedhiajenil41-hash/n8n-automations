@@ -124,7 +124,9 @@ async function request(target, { method = "GET", headers = {}, body } = {}, env 
   const options = { method, headers: { "User-Agent": USER_AGENT, ...headers, ...(body ? { "Content-Length": Buffer.byteLength(body) } : {}) }, timeout: REQUEST_TIMEOUT_MS, agent: false };
   if (proxy) {
     const tunnel = await openTunnel(proxy, url.hostname, Number(url.port) || 443);
-    options.createConnection = () => tls.connect({ socket: tunnel, servername: url.hostname });
+    const agent = new https.Agent();
+    agent.createConnection = () => tls.connect({ socket: tunnel, servername: url.hostname });
+    options.agent = agent;
   }
   return new Promise((done, fail) => {
     const call = (url.protocol === "https:" ? https : http).request(url, options, (response) => {
@@ -168,7 +170,7 @@ function parseArgs(argv) {
   if (args.delete && (args.dir || args.public || args.keepPrivate || args.check || args.draft)) throw new Error("--delete takes only --token-file and --project");
   if (args.public && args.keepPrivate) throw new Error("--make-public and --keep-private ask for opposite things; pass one");
   if (!args["token-file"] || !(args.dir || args.public || args.check || args.delete)) {
-    throw new Error("usage: node deploy.mjs --dir <folder to publish> --token-file <secret file> [--project <folder>] [--name <site name>] [--title <title>] [--bot-name <your name>] [--draft] [--keep-private] | --check --token-file <secret file> | --make-public --token-file <secret file> | --delete --token-file <secret file>");
+    throw new Error("usage: node deploy.mjs --dir <folder to publish> --token-file <secret file> [--project <folder>] [--name <site name>] [--title <title>] [--bot-name <your name>] [--draft] [--keep-private] | --check [--draft] [--dir <original built folder>] --token-file <secret file> | --make-public --token-file <secret file> | --delete --token-file <secret file>");
   }
   return args;
 }
@@ -189,7 +191,7 @@ function readSiteRecord(file) {
   return record;
 }
 
-const RECORD_KEYS = ["version", "siteId", "name", "url", "adminUrl", "title", "botId", "botName", "createdAt", "publishedAt", "deployId", "deployState", "access", "privateReason", "keepPrivate"];
+const RECORD_KEYS = ["version", "siteId", "name", "url", "adminUrl", "title", "botId", "botName", "createdAt", "publishedAt", "deployId", "deployState", "access", "privateReason", "keepPrivate", "deploySource", "draftDeploy"];
 const oneLine = (value, max) => String(value).replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, max);
 
 /** `.netlify-site.json`, a contract other code reads: known keys only, in a fixed order, and never the token. */
@@ -215,6 +217,13 @@ const PRIVATE_MESSAGES = { team: TEAM_KEEPS_PRIVATE, protected: STILL_ASKS_LOGIN
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
+const digestFingerprint = (digest) => createHash("sha256").update(JSON.stringify(digest)).digest("hex");
+
+function needsUploadList(deploy) {
+  return deploy.state === "preparing" ||
+    (["prepared", "uploading"].includes(deploy.state) && !Array.isArray(deploy.required));
+}
+
 /** Netlify (2026-11): where a team protects new sites, they answer 401 with a redirect to the team login until
  * `sso_login` is turned off on the site, so a 401 is a deployed site that only the account's team can open. Turning
  * it off takes a few seconds to show, so `expectPublic` waits through 401s. */
@@ -239,7 +248,6 @@ export async function publish(argv, env = process.env, { pollMs = 2000, waitMs =
   const dir = args.dir ? realpathSync(resolve(args.dir)) : null;
   const project = resolve(args.project ?? ".");
   const tokenFile = realpathSync(resolve(args["token-file"]));
-  if (dir && tokenFile.startsWith(dir + sep)) throw new Error("the token file is inside the folder to publish; keep it in .openmausbot-secrets");
   const token = readFileSync(tokenFile, "utf8").trim();
   if (!token) throw new Error("the token file is empty");
 
@@ -268,44 +276,121 @@ export async function publish(argv, env = process.env, { pollMs = 2000, waitMs =
         return error instanceof NetlifyError && PUBLIC_REFUSED.has(error.status) ? "refused" : scrub(error.message);
       }
     };
-    /** The person's choice, kept in the record so a later publish honours it until they ask for the site to be public. */
     const wantPrivate = args.keepPrivate || (site?.keepPrivate === true && !args.public);
+    const requirePrivate = async (draft) => {
+      const path = `/sites/${site.siteId}`;
+      const settings = draft
+        ? await api("Reading the site's access settings", "GET", path)
+        : await api("Making the site private", "PATCH", path, { sso_login: true, sso_login_context: "all" });
+      if (settings?.sso_login !== true || (draft
+        ? settings.sso_login_context !== "all"
+        : (settings.sso_login_context ?? "all") !== "all")) {
+        throw new Error("Netlify did not confirm team login protection for all deploys. Check Project configuration > General > Visitor access.");
+      }
+      const url = settings.ssl_url || site.url;
+      const deadline = Date.now() + linkWaitMs;
+      for (;;) {
+        const status = await request(url, {}, env).then((response) => response.status, () => 0);
+        if (status === 401) return;
+        if (Date.now() >= deadline) {
+          throw new Error("Could not verify that the site requires a Netlify login. Check Project configuration > General > Visitor access.");
+        }
+        await wait(pollMs);
+      }
+    };
     /** Opens the site unless the person wants it private (a draft never changes it), then checks the link. A private
      * answer says why: the `person` asked for it, the `team` refused the change, the site is still `protected` some
      * other way, or nothing was changed this time (`unknown`). */
-    const lookAt = async (url, { draft, open }) => {
-      const opened = draft || wantPrivate || !open ? null : await openToAll();
+    const lookAt = async (url, { draft, open, privateDeploy = wantPrivate }) => {
+      const opened = draft || privateDeploy || !open ? null : await openToAll();
       const link = await checkLink(url, env, { pollMs, waitMs: linkWaitMs, privateAfterMs, expectPublic: opened === "opened" });
+      if (privateDeploy && link.access !== "private") throw new Error("Could not verify that the deployed link requires a Netlify login.");
       if (link.access !== "private") return { link, record: { access: link.access, privateReason: undefined } };
-      if (draft) return { link: wantPrivate ? link : { ...link, message: DRAFT_ASKS_LOGIN }, record: {} };
+      if (draft) return { link: privateDeploy ? link : { ...link, message: DRAFT_ASKS_LOGIN }, record: {} };
       if (opened !== null && opened !== "opened" && opened !== "refused") {
         return { link: { ...link, message: `${opened}. The site is deployed; run again with --make-public in a minute.` }, record: { access: "private", privateReason: "unknown" } };
       }
-      const reason = wantPrivate ? "person" : opened === "refused" ? "team" : opened === "opened" ? "protected" : site.privateReason ?? "unknown";
+      const reason = privateDeploy ? "person" : opened === "refused" ? "team" : opened === "opened" ? "protected" : site.privateReason ?? "unknown";
       return { link: { ...link, privateReason: reason, ...(reason === "person" ? {} : { message: PRIVATE_MESSAGES[reason] }) }, record: { access: "private", privateReason: reason } };
     };
-    /** Waits for Netlify to finish a deploy, then for its link. A deploy still being processed at the deadline is
-     * neither a success nor a failure: the answer says so and `--check` picks it up. Only a ready production deploy
-     * opens the site, so a failed or draft one never changes who can see it. */
-    const finish = async (deploy, { draft, firstLook }) => {
-      const deadline = Date.now() + waitMs;
-      while (deploy.state !== "ready" && deploy.state !== "error" && Date.now() < deadline) {
+    const readSource = (folder) => {
+      if (tokenFile.startsWith(folder + sep)) throw new Error("the token file is inside the folder to publish; keep it in .openmausbot-secrets");
+      const { files, skipped } = collectFiles(folder);
+      if (!files.some((file) => file.path === "index.html")) throw new Error(`${folder} has no index.html at its top; publish the built output folder`);
+      const { digest, bySha } = buildDigest(files, (file) => {
+        const bytes = readFileSync(file.full);
+        if (bytes.includes(token)) throw new Error(`${file.path} contains the Netlify token; remove it before publishing`);
+        return bytes;
+      });
+      return { files, skipped, digest, bySha };
+    };
+    const uploadRequired = async (deploy, required, bySha) => {
+      const unknown = required.find((sha) => !bySha.has(sha));
+      if (unknown) throw new Error(`Netlify asked for a file this folder does not have (${unknown})`);
+      const queue = required.slice();
+      const upload = async (sha) => {
+        const file = bySha.get(sha);
+        const bytes = readFileSync(file.full);
+        if (createHash("sha1").update(bytes).digest("hex") !== sha) throw new Error(`${file.path} changed during the deploy`);
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            const response = await request(`${base}/deploys/${deploy.id}/files/${uploadPath(file.path)}`, { method: "PUT", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: bytes }, env);
+            if (response.status >= 200 && response.status < 300) return;
+            if (response.status < 500 || attempt === UPLOAD_TRIES) throw new NetlifyError(`Uploading ${file.path}`, response);
+          } catch (error) {
+            if (error instanceof NetlifyError || attempt === UPLOAD_TRIES) throw error;
+          }
+          await wait(pollMs);
+        }
+      };
+      await Promise.all(Array.from({ length: UPLOADS_AT_ONCE }, async () => {
+        for (let sha = queue.shift(); sha; sha = queue.shift()) await upload(sha);
+      }));
+    };
+    const finish = async (deploy, { draft, firstLook, source, local, privateDeploy = wantPrivate }) => {
+      const checkDeploy = () => api("Checking the deploy", "GET", `/sites/${site.siteId}/deploys/${deploy.id}`);
+      const preparationDeadline = Date.now() + waitMs;
+      while (needsUploadList(deploy) && Date.now() < preparationDeadline) {
         await wait(pollMs);
-        deploy = await api("Checking the deploy", "GET", `/sites/${site.siteId}/deploys/${deploy.id}`);
+        deploy = await checkDeploy();
+      }
+      const awaitingFiles = needsUploadList(deploy);
+      let uploaded = 0;
+      if (!awaitingFiles && deploy.state !== "ready" && deploy.state !== "error") {
+        const required = [...new Set(deploy.required ?? [])];
+        if (required.length) {
+          const folder = dir ?? source?.dir;
+          if (!folder) throw new Error("This deploy still needs files. Run --check with --dir pointing to the original built folder.");
+          const contents = local ?? readSource(realpathSync(folder));
+          if (source && digestFingerprint(contents.digest) !== source.fingerprint) {
+            throw new Error("The built files changed since this deploy started. Restore the original files or start a new deploy without --check.");
+          }
+          if (privateDeploy && !local) await requirePrivate(draft);
+          await uploadRequired(deploy, required, contents.bySha);
+          uploaded = required.length;
+        }
+      }
+      const deadline = Date.now() + waitMs;
+      while (!awaitingFiles && deploy.state !== "ready" && deploy.state !== "error" && Date.now() < deadline) {
+        await wait(pollMs);
+        deploy = await checkDeploy();
       }
       const state = deploy.state;
       if (state === "error") {
-        if (!draft) save({ deployState: state });
+        save(draft ? { draftDeploy: undefined } : { deployState: state, deploySource: undefined });
         throw new Error(`Netlify could not process the deploy${deploy.error_message ? `: ${deploy.error_message}` : ""}`);
       }
       const url = draft ? deploy.deploy_ssl_url || deploy.deploy_url : deploy.ssl_url || deploy.url || site.url;
-      const common = { ok: true, draft, siteId: site.siteId, name: site.name, url, adminUrl: site.adminUrl, deployId: deploy.id, state };
+      const common = { ok: true, draft, siteId: site.siteId, name: site.name, url, adminUrl: site.adminUrl, deployId: deploy.id, state, ...(awaitingFiles ? {} : { uploaded }) };
       if (state !== "ready") {
         if (!draft) save({ deployState: state });
-        return { ...common, pending: true, live: false, message: `Netlify is still processing this deploy (${state}). It is not live yet and has not failed. Run again with --check in a minute.` };
+        const command = draft ? "--check --draft" : "--check";
+        const progress = awaitingFiles ? "Netlify is still preparing the list of files to upload." : `Netlify is still processing this deploy (${state}).`;
+        return { ...common, pending: true, live: false, message: `${progress} Run again with ${command} in a minute to continue this deploy.` };
       }
-      const { link, record } = await lookAt(url, { draft, open: firstLook || args.public });
-      if (!draft) save({ url, deployState: state, ...(link.access ? record : {}), ...(firstLook ? { publishedAt: now().toISOString() } : {}) });
+      const { link, record } = await lookAt(url, { draft, open: firstLook || args.public, privateDeploy });
+      if (draft) save({ draftDeploy: undefined });
+      else save({ url, deployState: state, deploySource: undefined, ...(link.access ? record : {}), ...(firstLook ? { publishedAt: now().toISOString() } : {}) });
       return { ...common, ...link };
     };
 
@@ -321,8 +406,18 @@ export async function publish(argv, env = process.env, { pollMs = 2000, waitMs =
       };
     }
 
-    if (!dir) {
+    if (args.check || !dir) {
       if (!site) throw new Error(`${siteFile} is missing; publish the site first`);
+      if (args.draft) {
+        const pending = site.draftDeploy;
+        if (!pending) throw new Error("there is no pending draft in this project");
+        const deploy = await api("Checking the draft", "GET", `/sites/${site.siteId}/deploys/${pending.id}`);
+        return await finish(deploy, { draft: true, firstLook: false, source: pending.source, privateDeploy: pending.keepPrivate || wantPrivate });
+      }
+      if (args.keepPrivate) {
+        await requirePrivate(false);
+        save({ keepPrivate: true, access: "private", privateReason: "person" });
+      }
       if (args.public) save({ keepPrivate: undefined });
       if (!site.deployId) {
         const { link, record } = await lookAt(site.url, { draft: false, open: args.public });
@@ -330,14 +425,11 @@ export async function publish(argv, env = process.env, { pollMs = 2000, waitMs =
         return { ok: true, draft: false, siteId: site.siteId, name: site.name, url: site.url, adminUrl: site.adminUrl, ...link };
       }
       const deploy = await api("Checking the deploy", "GET", `/sites/${site.siteId}/deploys/${site.deployId}`);
-      return await finish(deploy, { draft: false, firstLook: site.deployState !== "ready" || !site.publishedAt });
+      return await finish(deploy, { draft: false, firstLook: site.deployState !== "ready" || !site.publishedAt, source: site.deploySource });
     }
 
-    const { files, skipped } = collectFiles(dir);
-    if (!files.some((file) => file.path === "index.html")) throw new Error(`${args.dir} has no index.html at its top; publish the built output folder`);
-    const { digest, bySha } = buildDigest(files);
-    const leaking = files.find((file) => readFileSync(file.full).includes(token));
-    if (leaking) throw new Error(`${leaking.path} contains the Netlify token; remove it before publishing`);
+    const local = readSource(dir);
+    const { files, skipped, digest } = local;
 
     const created = !site;
     const labels = {
@@ -351,42 +443,27 @@ export async function publish(argv, env = process.env, { pollMs = 2000, waitMs =
     } else if (Object.keys(labels).length && !args.draft) {
       save(labels);
     }
-    if (!args.draft && (args.keepPrivate || args.public)) save({ keepPrivate: args.keepPrivate || undefined });
+    if (wantPrivate) {
+      await requirePrivate(args.draft);
+      if (!args.draft) save({ keepPrivate: true, access: "private", privateReason: "person" });
+    } else if (!args.draft && args.public) {
+      save({ keepPrivate: undefined });
+    }
 
-    let deploy = await api("Starting the deploy", "POST", `/sites/${site.siteId}/deploys`, {
+    const deploy = await api("Starting the deploy", "POST", `/sites/${site.siteId}/deploys`, {
       files: digest,
       ...(args.draft ? { draft: true } : {}),
       ...(files.length >= ASYNC_FROM_FILES ? { async: true } : {}),
     });
-    if (!args.draft) save({ deployId: deploy.id, deployState: deploy.state });
-    const prepared = Date.now() + waitMs;
-    while (!Array.isArray(deploy.required) && deploy.state === "preparing" && Date.now() < prepared) {
-      await wait(pollMs);
-      deploy = await api("Preparing the deploy", "GET", `/sites/${site.siteId}/deploys/${deploy.id}`);
-    }
-    const required = [...new Set(deploy.required ?? [])];
-    const unknown = required.find((sha) => !bySha.has(sha));
-    if (unknown) throw new Error(`Netlify asked for a file this folder does not have (${unknown})`);
-    const queue = required.map((sha) => bySha.get(sha));
-    const upload = async (file) => {
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          const response = await request(`${base}/deploys/${deploy.id}/files/${uploadPath(file.path)}`, { method: "PUT", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: readFileSync(file.full) }, env);
-          if (response.status >= 200 && response.status < 300) return;
-          if (response.status < 500 || attempt === UPLOAD_TRIES) throw new NetlifyError(`Uploading ${file.path}`, response);
-        } catch (error) {
-          if (error instanceof NetlifyError || attempt === UPLOAD_TRIES) throw error;
-        }
-        await wait(pollMs);
-      }
-    };
-    await Promise.all(Array.from({ length: UPLOADS_AT_ONCE }, async () => {
-      for (let file = queue.shift(); file; file = queue.shift()) await upload(file);
-    }));
+    const source = { dir, fingerprint: digestFingerprint(digest) };
+    save(args.draft
+      ? { draftDeploy: { id: deploy.id, source, keepPrivate: wantPrivate } }
+      : { deployId: deploy.id, deployState: deploy.state, deploySource: source });
 
+    const result = await finish(deploy, { draft: args.draft, firstLook: !args.draft, source, local });
     return {
-      ...(await finish(deploy, { draft: args.draft, firstLook: !args.draft })), created,
-      files: files.length, uploaded: required.length, alreadyOnNetlify: new Set(Object.values(digest)).size - required.length,
+      ...result, created, files: files.length,
+      ...(result.uploaded === undefined ? {} : { alreadyOnNetlify: new Set(Object.values(digest)).size - result.uploaded }),
       bytes: files.reduce((sum, file) => sum + file.size, 0), skipped,
     };
   } catch (error) {
